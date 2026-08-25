@@ -29,7 +29,9 @@ from InvenTree.helpers import normalize
 from part.models import BomItem, Part
 from part.serializers import BomItemSerializer
 from plugin import InvenTreePlugin
-from plugin.mixins import DataExportMixin, SettingsMixin, UrlsMixin
+from plugin.mixins import (
+    DataExportMixin, ScheduleMixin, SettingsMixin, UrlsMixin,
+)
 
 try:
     # UserInterfaceMixin adds the part-page panel/button. Available on newer
@@ -123,9 +125,19 @@ class CollatedBomOptionsSerializer(serializers.Serializer):
 
 
 class CollatedBomExporterPlugin(
-    DataExportMixin, UrlsMixin, SettingsMixin, UserInterfaceMixin, InvenTreePlugin
+    DataExportMixin, UrlsMixin, SettingsMixin, ScheduleMixin,
+    UserInterfaceMixin, InvenTreePlugin
 ):
     """Export a BOM with identical parts collated into one line each."""
+
+    # Refresh DigiKey lead times automatically in the background (worker), so
+    # nobody has to run the test/apply pages by hand.
+    SCHEDULED_TASKS = {
+        'digikey_leadtimes': {
+            'func': 'update_digikey_lead_times',
+            'schedule': 'D',  # daily
+        },
+    }
 
     # DigiKey API settings. The user enters these in the plugin settings inside
     # InvenTree; the secret is protected so it is never shown back.
@@ -156,6 +168,19 @@ class CollatedBomExporterPlugin(
             'default': '7',
             'validator': int,
         },
+        'SUPPLIER_LEAD_DEFAULTS': {
+            'name': 'Supplier default lead times',
+            'description': 'Fallback lead time (days) per supplier, one per line '
+                           'as "Supplier name = days" (e.g. "Treotham = 10"). '
+                           'Used when a part has no lead time of its own.',
+            'default': '',
+        },
+        'DIGIKEY_LAST_RUN': {
+            'name': 'DigiKey last refreshed',
+            'description': 'When the DigiKey lead times were last auto-refreshed '
+                           '(set automatically).',
+            'default': 'never',
+        },
     }
 
     NAME = 'Collated BOM Exporter'
@@ -166,7 +191,7 @@ class CollatedBomExporterPlugin(
         'a single line each, with true total quantities, a stock check and '
         'pack-rounded order pricing.'
     )
-    VERSION = '0.5.1'
+    VERSION = '0.6.0'
     AUTHOR = _('Contour3D')
 
     ExportOptionsSerializer = CollatedBomOptionsSerializer
@@ -427,8 +452,7 @@ class CollatedBomExporterPlugin(
             'supplier_part': best,
         }
 
-    @staticmethod
-    def _lead_time(part, supplier_part=None):
+    def _lead_time(self, part, supplier_part=None):
         """Lead time in days for a part, from wherever it is recorded.
 
         Lead time is treated as a property of the PART (how long that item
@@ -439,48 +463,98 @@ class CollatedBomExporterPlugin(
           3. a "lead_time: 14" tag in the part's notes,
           4. the native SupplierPart.lead_time attribute (days or a duration),
           5. SupplierPart.metadata,
-          6. a "lead_time: 14" tag in the supplier part note.
+          6. a "lead_time: 14" tag in the supplier part note,
+          7. the supplier's default lead time from plugin settings.
 
         Returns a whole number of days, or None if nothing is recorded.
         """
         # 1. Part parameter (where Charlotte records it).
-        value = CollatedBomExporterPlugin._part_parameter_days(part)
+        value = self._part_parameter_days(part)
         if value is not None:
             return value
 
         # 2. Part metadata.
-        value = CollatedBomExporterPlugin._metadata_days(part)
+        value = self._metadata_days(part)
         if value is not None:
             return value
 
         # 3. A tag in the part notes.
         note = getattr(part, 'notes', None) or getattr(part, 'note', None) or ''
-        value = CollatedBomExporterPlugin._parse_lead_tag(str(note))
+        value = self._parse_lead_tag(str(note))
         if value is not None:
             return value
 
-        if supplier_part is None:
+        if supplier_part is not None:
+            # 4. Native SupplierPart attribute (exists but usually no UI).
+            raw = getattr(supplier_part, 'lead_time', None)
+            days = getattr(raw, 'days', None)  # timedelta support
+            value = (
+                _dec(days, default=None) if days is not None
+                else _dec(raw, default=None) if raw not in (None, '')
+                else None
+            )
+            if value is not None and value > ZERO:
+                return value
+
+            # 5. Supplier part metadata.
+            value = self._metadata_days(supplier_part)
+            if value is not None:
+                return value
+
+            # 6. A tag in the supplier part note.
+            note = (getattr(supplier_part, 'note', None)
+                    or getattr(supplier_part, 'notes', None) or '')
+            value = self._parse_lead_tag(str(note))
+            if value is not None:
+                return value
+
+        # 7. Supplier default lead time from plugin settings (fallback so
+        #    every part gets an approximate number).
+        return self._supplier_default_days(part, supplier_part)
+
+    def _supplier_default_days(self, part, supplier_part=None):
+        """Fallback lead time from the 'Supplier default lead times' setting.
+
+        Matches the part's supplier name against the user's list of
+        "Supplier = days" lines. Returns days, or None if no match.
+        """
+        defaults = self._parse_supplier_defaults()
+        if not defaults:
             return None
 
-        # 4. Native SupplierPart attribute (exists but usually no UI).
-        raw = getattr(supplier_part, 'lead_time', None)
-        days = getattr(raw, 'days', None)  # timedelta support
-        value = (
-            _dec(days, default=None) if days is not None
-            else _dec(raw, default=None) if raw not in (None, '')
-            else None
-        )
-        if value is not None and value > ZERO:
-            return value
+        # Collect candidate supplier names for this part.
+        names = []
+        if supplier_part is not None:
+            sup = getattr(supplier_part, 'supplier', None)
+            if getattr(sup, 'name', None):
+                names.append(sup.name)
+        try:
+            for sp in part.supplier_parts.all():
+                sup = getattr(sp, 'supplier', None)
+                if getattr(sup, 'name', None):
+                    names.append(sup.name)
+        except Exception:
+            pass
 
-        # 5. Supplier part metadata.
-        value = CollatedBomExporterPlugin._metadata_days(supplier_part)
-        if value is not None:
-            return value
+        for name in names:
+            key = name.strip().lower()
+            if key in defaults:
+                return defaults[key]
+        return None
 
-        # 6. A tag in the supplier part note.
-        note = getattr(supplier_part, 'note', None) or getattr(supplier_part, 'notes', None) or ''
-        return CollatedBomExporterPlugin._parse_lead_tag(str(note))
+    def _parse_supplier_defaults(self):
+        """Parse the 'Supplier = days' settings block into {name_lower: days}."""
+        raw = self.get_setting('SUPPLIER_LEAD_DEFAULTS') or ''
+        out = {}
+        for line in str(raw).splitlines():
+            if '=' not in line:
+                continue
+            name, _sep, days = line.partition('=')
+            name = name.strip().lower()
+            value = _dec(days.strip(), default=None)
+            if name and value is not None and value > ZERO:
+                out[name] = value
+        return out
 
     @staticmethod
     def _metadata_days(obj):
@@ -809,8 +883,10 @@ export default renderPanel;
         except Exception as exc:
             return {'error': f'{exc}'}
 
+        if resp.status_code == 404:
+            return {'error': 'discontinued / not found'}
         if resp.status_code != 200:
-            return {'error': f'HTTP {resp.status_code}: {resp.text[:160]}'}
+            return {'error': f'error {resp.status_code}'}
 
         try:
             product = resp.json().get('Product', {}) or {}
@@ -888,29 +964,36 @@ export default renderPanel;
                 f'<tr><td>{part_name}</td><td>{sku}</td>{cells}</tr>'
             )
 
+        last_run = self.get_setting('DIGIKEY_LAST_RUN') or 'never'
         html = (
             '<h3>DigiKey lead-time test (read-only, nothing saved)</h3>'
-            f'<p>Checked {len(parts)} DigiKey supplier parts. '
-            '<b>Lead days</b> is what would be written: in-stock parts use the '
-            'shipping estimate, out-of-stock use the factory lead weeks.</p>'
+            f'<p><b>This page shows a sample of {len(parts)} parts only</b>, just '
+            'to check accuracy quickly. The daily background job and the apply '
+            'step process <b>every</b> DigiKey part - there is no 15 limit on '
+            'those.</p>'
+            f'<p><b>Lead days</b> is what gets written: in stock -> shipping '
+            'estimate, out of stock -> factory lead weeks.</p>'
+            f'<p style="color:#555;">DigiKey lead times last auto-refreshed: '
+            f'<b>{last_run}</b>. They refresh automatically every day.</p>'
             '<table border="1" cellpadding="6" cellspacing="0" '
             'style="border-collapse:collapse;font-family:sans-serif;">'
             '<tr style="background:#1F2A37;color:#fff;">'
             '<th>Part</th><th>DigiKey SKU</th><th>Lead days</th>'
             '<th>Stock</th><th>Factory days</th><th>Factory (weeks)</th></tr>'
             + ''.join(rows) + '</table>'
-            '<p style="margin-top:14px;font-family:sans-serif;">Happy with these? '
-            'Visit <b>digikey-apply/</b> to write them into each part as a '
-            'Lead Time (days) value - it only fills parts that have no lead time '
-            'set, so your own numbers are never overwritten.</p>'
+            '<p style="margin-top:14px;font-family:sans-serif;">The daily job '
+            'keeps these current automatically. To fill them in right now for '
+            '<b>all</b> parts, visit <b>digikey-apply/</b>.</p>'
         )
         return HttpResponse(html, content_type='text/html')
 
-    def _set_part_lead_time(self, part, days):
-        """Write a lead time onto a part, only if it has none. Returns action.
+    def _set_part_lead_time(self, part, days, overwrite=False):
+        """Write a lead time onto a part. Returns a short action string.
 
         Uses a 'Lead Time (days)' part parameter (created once if missing).
-        Never overwrites an existing value, so manual entries always win.
+        With overwrite=False, never touches an existing value (manual entries
+        win). With overwrite=True (the daily refresh), it keeps the value
+        current with the latest DigiKey number.
         """
         from part.models import PartParameter, PartParameterTemplate
 
@@ -922,14 +1005,63 @@ export default renderPanel;
             defaults={'units': 'day'},
         )
         existing = PartParameter.objects.filter(part=part, template=template).first()
-        if existing and str(existing.data).strip() not in ('', 'None'):
+        has_value = existing and str(existing.data).strip() not in ('', 'None')
+        if has_value and not overwrite:
             return 'skipped (already set)'
+        if has_value and str(existing.data).strip() == str(int(days)):
+            return 'unchanged'
 
         PartParameter.objects.update_or_create(
             part=part, template=template,
             defaults={'data': str(int(days))},
         )
-        return f'set {int(days)}'
+        return ('updated' if has_value else 'set') + f' {int(days)}'
+
+    def update_digikey_lead_times(self):
+        """Daily background refresh of DigiKey lead times (runs in the worker).
+
+        Processes ALL DigiKey supplier parts, overwriting so the numbers stay
+        current as stock/lead times change. Records when it last ran.
+        """
+        import logging
+
+        from company.models import SupplierPart
+
+        logger = logging.getLogger('inventree')
+
+        token, error = self._digikey_token()
+        if error:
+            logger.warning('DigiKey lead-time refresh skipped: %s', error)
+            return
+
+        parts = SupplierPart.objects.filter(
+            supplier__name__icontains='digikey'
+        ).select_related('part')
+
+        updated = 0
+        checked = 0
+        for sp in parts:
+            sku = getattr(sp, 'SKU', '') or ''
+            part = getattr(sp, 'part', None)
+            if not sku or part is None:
+                continue
+            checked += 1
+            info = self._digikey_lookup(token, sku)
+            if info.get('error'):
+                continue
+            action = self._set_part_lead_time(
+                part, info.get('effective_days'), overwrite=True)
+            if action.startswith(('set', 'updated')):
+                updated += 1
+
+        stamp = timezone.now().strftime('%Y-%m-%d %H:%M')
+        try:
+            self.set_setting('DIGIKEY_LAST_RUN', stamp)
+        except Exception:
+            pass
+        logger.info(
+            'DigiKey lead-time refresh: checked %s, updated %s at %s',
+            checked, updated, stamp)
 
     def digikey_apply(self, request):
         """Fetch DigiKey lead times and write them into parts (only if empty)."""
