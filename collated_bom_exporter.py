@@ -191,7 +191,7 @@ class CollatedBomExporterPlugin(
         'a single line each, with true total quantities, a stock check and '
         'pack-rounded order pricing.'
     )
-    VERSION = '0.6.0'
+    VERSION = '0.7.0'
     AUTHOR = _('Contour3D')
 
     ExportOptionsSerializer = CollatedBomOptionsSerializer
@@ -289,8 +289,14 @@ class CollatedBomExporterPlugin(
                 unit_price = row.get('_unit_price')
                 row['supplier'] = row.get('_supplier', '')
                 row['supplier_sku'] = row.get('_sku', '')
+                row['mpn'] = row.get('_mpn', '')
                 row['pack_size'] = normalize(pack)
                 row['order_quantity'] = normalize(order_qty)
+
+                pmin = row.get('_price_min')
+                pmax = row.get('_price_max')
+                row['price_min'] = normalize(pmin) if pmin is not None else ''
+                row['price_max'] = normalize(pmax) if pmax is not None else ''
 
                 lead = row.get('_lead_time')
                 row['lead_time'] = normalize(_dec(lead)) if lead is not None else ''
@@ -320,7 +326,8 @@ class CollatedBomExporterPlugin(
         # Strip the private working fields before returning.
         for row in rows:
             for key in ('_total', '_available', '_refs', '_level', '_pack',
-                        '_unit_price', '_supplier', '_sku', '_lead_time'):
+                        '_unit_price', '_price_min', '_price_max',
+                        '_supplier', '_sku', '_mpn', '_lead_time'):
                 row.pop(key, None)
 
         return rows, grand_total
@@ -388,9 +395,12 @@ class CollatedBomExporterPlugin(
 
             if self.export_pricing:
                 row['_unit_price'] = self._unit_price(data)
+                row['_price_min'] = _dec(data.get('pricing_min'), default=None)
+                row['_price_max'] = _dec(data.get('pricing_max'), default=None)
                 info = self._supplier_info(part)
                 row['_supplier'] = info['supplier']
                 row['_sku'] = info['sku']
+                row['_mpn'] = info['mpn']
                 row['_pack'] = info['pack']
                 # Lead time lives on the part (how long the item takes), so read
                 # it from the part regardless of whether a supplier is set.
@@ -420,7 +430,8 @@ class CollatedBomExporterPlugin(
         never fails on an incompletely set up part. 'supplier_part' is the
         chosen SupplierPart (or None) for the lead-time lookup.
         """
-        blank = {'supplier': '', 'sku': '', 'pack': ONE, 'supplier_part': None}
+        blank = {'supplier': '', 'sku': '', 'mpn': '', 'pack': ONE,
+                 'supplier_part': None}
 
         try:
             supplier_parts = list(part.supplier_parts.all())
@@ -448,9 +459,34 @@ class CollatedBomExporterPlugin(
         return {
             'supplier': getattr(supplier, 'name', '') or '',
             'sku': getattr(best, 'SKU', '') or '',
+            'mpn': CollatedBomExporterPlugin._mpn(part, best),
             'pack': CollatedBomExporterPlugin._pack_size(best),
             'supplier_part': best,
         }
+
+    @staticmethod
+    def _mpn(part, supplier_part=None):
+        """Manufacturer part number for a part.
+
+        The number on a supplier's invoice is often the manufacturer part
+        number rather than the supplier SKU, so both are exported for matching.
+        Prefers the manufacturer part linked to the chosen supplier part, then
+        falls back to any manufacturer part recorded against the part. Returns
+        '' when none is recorded.
+        """
+        if supplier_part is not None:
+            mp = getattr(supplier_part, 'manufacturer_part', None)
+            mpn = getattr(mp, 'MPN', None)
+            if mpn:
+                return str(mpn)
+        try:
+            for mp in part.manufacturer_parts.all():
+                mpn = getattr(mp, 'MPN', None)
+                if mpn:
+                    return str(mpn)
+        except Exception:
+            pass
+        return ''
 
     def _lead_time(self, part, supplier_part=None):
         """Lead time in days for a part, from wherever it is recorded.
@@ -670,11 +706,14 @@ class CollatedBomExporterPlugin(
     def update_headers(self, headers, context, **kwargs):
         """Replace the default columns with the collated column set.
 
-        IPN is dropped (not needed) and Description is placed on the far right
-        so the quantities and pricing read first.
+        IPN, Supplier SKU and Manufacturer Part No are all included so the
+        rows can be matched against supplier invoices (which quote whichever
+        number they like). Description is placed on the far right so the
+        quantities and pricing read first.
         """
         columns: "OrderedDict[str, str]" = OrderedDict()
         columns['part'] = _('Part')
+        columns['ipn'] = _('IPN')
         columns['bom_level'] = _('BOM Level')
         columns['total_quantity'] = _('Total Quantity Required')
 
@@ -686,9 +725,12 @@ class CollatedBomExporterPlugin(
         if self.export_pricing:
             columns['supplier'] = _('Supplier')
             columns['supplier_sku'] = _('Supplier SKU')
+            columns['mpn'] = _('Manufacturer Part No')
             columns['pack_size'] = _('Pack Size')
             columns['order_quantity'] = _('Order Qty')
             columns['unit_price'] = _('Unit Price')
+            columns['price_min'] = _('Price Min')
+            columns['price_max'] = _('Price Max')
             columns['line_total'] = _('Line Total')
             columns['lead_time'] = _('Lead Time (days)')
 
@@ -704,14 +746,19 @@ class CollatedBomExporterPlugin(
     DOWNLOAD_COLUMNS = [
         ('ordered', _('Ordered')),
         ('part', _('Part')),
+        ('ipn', _('IPN')),
         ('bom_level', _('BOM Level')),
         ('total_quantity', _('Total Quantity Required')),
         ('available_stock', _('Current Stock')),
         ('shortfall', _('Shortfall')),
         ('buildable', _('Enough In Stock')),
         ('supplier', _('Supplier')),
+        ('supplier_sku', _('Supplier SKU')),
+        ('mpn', _('Manufacturer Part No')),
         ('order_quantity', _('Order Qty')),
         ('unit_price', _('Unit Price')),
+        ('price_min', _('Price Min')),
+        ('price_max', _('Price Max')),
         ('line_total', _('Line Total')),
         ('lead_time', _('Lead Time (days)')),
         ('est_delivery', _('Est. Delivery (if ordered today)')),
@@ -1228,7 +1275,7 @@ export default renderPanel;
         ws.freeze_panes = 'B2'
         ws.auto_filter.ref = f'A1:{get_column_letter(n)}1'
 
-        for key in ('unit_price', 'line_total'):
+        for key in ('unit_price', 'price_min', 'price_max', 'line_total'):
             c = idx[key] + 1
             for r in range(2, total_row + 1):
                 ws.cell(row=r, column=c).number_format = '$#,##0.00'
@@ -1301,7 +1348,8 @@ export default renderPanel;
             tc = ws.cell(row=total_row, column=c)
             tc.font = Font(bold=True)
             tc.border = top_border
-            if keys[c - 1] in ('unit_price', 'line_total'):
+            if keys[c - 1] in ('unit_price', 'price_min', 'price_max',
+                               'line_total'):
                 tc.number_format = '$#,##0.00'
 
         for c, key in enumerate(keys, start=1):
