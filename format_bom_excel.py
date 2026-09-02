@@ -35,8 +35,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 
 
 # --- Column names -----------------------------------------------------------
-# IPN, Supplier SKU and Manufacturer Part No are kept for invoice matching.
-DROP_COLUMNS = ["Pack Size", "Reference"]
+DROP_COLUMNS = ["IPN", "Supplier SKU", "Pack Size", "Reference"]
 # Rename source columns to friendlier headings (handles older exports too).
 RENAME_COLUMNS = {"BOM Lines": "Recurrences"}
 DESCRIPTION_COLUMN = "Description"
@@ -44,7 +43,7 @@ STOCK_FLAG_COLUMN = "Enough In Stock"
 LEAD_COLUMN = "Lead Time (days)"
 DELIVERY_COLUMN = "Est. Delivery (if ordered today)"
 ORDERED_COLUMN = "Ordered"
-CURRENCY_COLUMNS = ["Unit Price", "Price Min", "Price Max", "Line Total"]
+CURRENCY_COLUMNS = ["Unit Price", "Line Total"]
 # Only total the money. Summing quantities across unlike parts (metres of cable
 # plus counts of connectors) is meaningless, so those columns get no total.
 SUM_COLUMNS = ["Line Total"]
