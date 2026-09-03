@@ -191,7 +191,7 @@ class CollatedBomExporterPlugin(
         'a single line each, with true total quantities, a stock check and '
         'pack-rounded order pricing.'
     )
-    VERSION = '0.6.0'
+    VERSION = '0.7.0'
     AUTHOR = _('Contour3D')
 
     ExportOptionsSerializer = CollatedBomOptionsSerializer
@@ -732,6 +732,8 @@ class CollatedBomExporterPlugin(
         return [
             path('download/<int:pk>/', self.download_formatted_bom,
                  name='collated-bom-download'),
+            path('download-category/<int:pk>/', self.download_category_bom,
+                 name='collated-bom-download-category'),
             path('panel.js', self.serve_panel_js, name='collated-bom-panel-js'),
             path('digikey-test/', self.digikey_test,
                  name='collated-bom-digikey-test'),
@@ -742,41 +744,58 @@ class CollatedBomExporterPlugin(
     # ---- Part-page button (custom UI panel) --------------------------------
 
     def get_ui_panels(self, request, context, **kwargs):
-        """Add a 'Collated BOM' panel with a download button to Part pages.
+        """Add a 'Collated BOM' download panel to Part and Category pages.
 
-        Only shows for assemblies (parts that have a BOM).
+        On a Part page it downloads that assembly's collated BOM (assemblies
+        only). On a Category page it downloads one combined collated BOM for
+        every assembly in the category and its sub-categories.
         """
         target = context.get('target_model') or context.get('model')
-        if target != 'part':
-            return []
-
         pk = context.get('target_id') or context.get('pk') or context.get('id')
         if pk is None:
             return []
 
-        # Only show for assemblies.
-        try:
-            part = Part.objects.get(pk=pk)
-            if not getattr(part, 'assembly', False):
-                return []
-        except Exception:
-            pass
+        if target == 'part':
+            # Only show for assemblies.
+            try:
+                part = Part.objects.get(pk=pk)
+                if not getattr(part, 'assembly', False):
+                    return []
+            except Exception:
+                pass
+            return [self._bom_panel(
+                f'/plugin/{self.SLUG}/download/{pk}/', pk, _('Collated BOM'))]
 
-        return [
-            {
-                'key': 'collated-bom',
-                'title': _('Collated BOM'),
-                'label': _('Collated BOM'),
-                'icon': 'ti:file-spreadsheet:outline',
-                # Served by this plugin's own URL (see serve_panel_js), not a
-                # static file.
-                'source': f'/plugin/{self.SLUG}/panel.js',
-                'context': {
-                    'download_url': f'/plugin/{self.SLUG}/download/{pk}/',
-                    'pk': pk,
-                },
-            }
-        ]
+        if target == 'partcategory':
+            # Only show when the category (or its children) has an assembly.
+            try:
+                from part.models import PartCategory
+                category = PartCategory.objects.get(pk=pk)
+                if not self._category_assemblies(category):
+                    return []
+            except Exception:
+                pass
+            return [self._bom_panel(
+                f'/plugin/{self.SLUG}/download-category/{pk}/', pk,
+                _('Collated BOM (Category)'))]
+
+        return []
+
+    def _bom_panel(self, download_url, pk, title):
+        """Build one 'Collated BOM' UI panel descriptor."""
+        return {
+            'key': 'collated-bom',
+            'title': title,
+            'label': title,
+            'icon': 'ti:file-spreadsheet:outline',
+            # Served by this plugin's own URL (see serve_panel_js), not a
+            # static file.
+            'source': f'/plugin/{self.SLUG}/panel.js',
+            'context': {
+                'download_url': download_url,
+                'pk': pk,
+            },
+        }
 
     def serve_panel_js(self, request):
         """Serve the small JS module that renders the download button."""
@@ -1113,6 +1132,77 @@ export default renderPanel;
             + ''.join(rows) + '</table>'
         )
         return HttpResponse(html, content_type='text/html')
+
+    @staticmethod
+    def _category_assemblies(category):
+        """Every assembly part in a category and its sub-categories.
+
+        Walks down into nested sub-categories (MPTT descendants) so one export
+        covers the whole branch. Returns active assemblies, sorted by name.
+        """
+        try:
+            categories = category.get_descendants(include_self=True)
+        except Exception:
+            categories = [category]
+
+        return list(
+            Part.objects.filter(category__in=categories, assembly=True, active=True)
+            .order_by('name')
+        )
+
+    def download_category_bom(self, request, pk):
+        """Build one combined collated BOM for every assembly in a category.
+
+        Assumes you are building one of each assembly in the category (and its
+        sub-categories); parts shared across those assemblies are rolled into a
+        single line with the true total.
+        """
+        from part.models import PartCategory
+
+        try:
+            category = PartCategory.objects.get(pk=pk)
+        except PartCategory.DoesNotExist:
+            return HttpResponse('Category not found', status=404)
+
+        # Same full-detail options as the one-click part download.
+        self.serializer_class = BomItemSerializer
+        self.components_only = True
+        self.export_levels = 0
+        self.export_stock_data = True
+        self.export_pricing = True
+        self.round_to_packs = True
+
+        assemblies = self._category_assemblies(category)
+        if not assemblies:
+            return HttpResponse(
+                'No assemblies found in this category (or its sub-categories).',
+                status=404,
+            )
+
+        # Treat every assembly's top-level BOM items as one combined set so
+        # _collate_rows rolls shared parts together across all of them.
+        combined = []
+        for part in assemblies:
+            items = BomItemSerializer.annotate_queryset(
+                self.prefetch_queryset(part.get_bom_items())
+            )
+            combined.extend(list(items))
+
+        rows, grand_total = self._collate_rows(combined)
+
+        content = self._build_workbook_bytes(rows, grand_total)
+        date = timezone.now().date().isoformat()
+        safe_name = ''.join(
+            c if c.isalnum() or c in '-_' else '_' for c in str(category.name))
+        filename = f'Collated_BOM_Category_{safe_name}_{date}.xlsx'
+        response = HttpResponse(
+            content,
+            content_type=(
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            ),
+        )
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response
 
     def download_formatted_bom(self, request, pk):
         """Build and return the fully styled collated BOM for a part."""
