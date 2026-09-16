@@ -191,7 +191,7 @@ class CollatedBomExporterPlugin(
         'a single line each, with true total quantities, a stock check and '
         'pack-rounded order pricing.'
     )
-    VERSION = '0.7.1'
+    VERSION = '0.8.1'
     AUTHOR = _('Contour3D')
 
     ExportOptionsSerializer = CollatedBomOptionsSerializer
@@ -236,18 +236,21 @@ class CollatedBomExporterPlugin(
 
         return rows
 
-    def _collate_rows(self, top_items):
+    def _collate_rows(self, top_items, multiplier=ONE):
         """Collate the BOM tree under the given top-level items.
 
         Returns (rows, grand_total) where rows is the finalised list of dicts
         (without the TOTAL row). Shared by the export dialog and the styled
         download so both produce identical numbers.
+
+        `multiplier` scales every quantity, so a Build Order for 3 units
+        exports the parts needed for all 3.
         """
         # part id -> collated row
         self.collated: "OrderedDict[int, dict]" = OrderedDict()
 
         for bom_item in top_items:
-            self._process(bom_item, level=1, multiplier=ONE)
+            self._process(bom_item, level=1, multiplier=_dec(multiplier, ONE))
 
         rows = list(self.collated.values())
         grand_total = ZERO
@@ -292,6 +295,14 @@ class CollatedBomExporterPlugin(
                 row['mpn'] = row.get('_mpn', '')
                 row['pack_size'] = normalize(pack)
                 row['order_quantity'] = normalize(order_qty)
+                row['supplier_link'] = row.get('_supplier_link', '')
+
+                row['price_updated'] = row.get('_price_updated', '')
+
+                stored = row.get('_supplier_price')
+                row['supplier_price'] = (
+                    normalize(_dec(stored)) if stored is not None else ''
+                )
 
                 pmin = row.get('_price_min')
                 pmax = row.get('_price_max')
@@ -327,7 +338,9 @@ class CollatedBomExporterPlugin(
         for row in rows:
             for key in ('_total', '_available', '_refs', '_level', '_pack',
                         '_unit_price', '_price_min', '_price_max',
-                        '_supplier', '_sku', '_mpn', '_lead_time'):
+                        '_supplier', '_sku', '_mpn', '_lead_time',
+                        '_supplier_link', '_supplier_price',
+                        '_price_updated'):
                 row.pop(key, None)
 
         return rows, grand_total
@@ -402,6 +415,9 @@ class CollatedBomExporterPlugin(
                 row['_sku'] = info['sku']
                 row['_mpn'] = info['mpn']
                 row['_pack'] = info['pack']
+                row['_supplier_link'] = info['link']
+                row['_supplier_price'] = info['price']
+                row['_price_updated'] = info['price_updated']
                 # Lead time lives on the part (how long the item takes), so read
                 # it from the part regardless of whether a supplier is set.
                 row['_lead_time'] = self._lead_time(part, info['supplier_part'])
@@ -431,6 +447,7 @@ class CollatedBomExporterPlugin(
         chosen SupplierPart (or None) for the lead-time lookup.
         """
         blank = {'supplier': '', 'sku': '', 'mpn': '', 'pack': ONE,
+                 'link': '', 'price': None, 'price_updated': '',
                  'supplier_part': None}
 
         try:
@@ -461,6 +478,13 @@ class CollatedBomExporterPlugin(
             'sku': getattr(best, 'SKU', '') or '',
             'mpn': CollatedBomExporterPlugin._mpn(part, best),
             'pack': CollatedBomExporterPlugin._pack_size(best),
+            # The supplier's own product page, so a buyer can go straight to it
+            # to check the current price.
+            'link': getattr(best, 'link', '') or '',
+            # What InvenTree currently holds for this supplier part, which is
+            # the number being checked against the supplier's website.
+            'price': CollatedBomExporterPlugin._cheapest_price(best),
+            'price_updated': CollatedBomExporterPlugin._price_updated(best),
             'supplier_part': best,
         }
 
@@ -663,8 +687,13 @@ class CollatedBomExporterPlugin(
         return _dec(match.group(0), default=None) if match else None
 
     @staticmethod
-    def _cheapest_price(supplier_part):
-        """Lowest per-unit price across a supplier part's price breaks."""
+    def _cheapest_break(supplier_part):
+        """Cheapest price break for a supplier part, as (per_unit, break).
+
+        Returns (None, None) when the part has no usable price break. Price and
+        'last updated' are both read from this one result so the date on the
+        export always belongs to the price next to it.
+        """
         breaks = []
         for attr in ('pricebreaks', 'price_breaks'):
             manager = getattr(supplier_part, attr, None)
@@ -679,6 +708,7 @@ class CollatedBomExporterPlugin(
         pack = pack if pack > ZERO else ONE
 
         cheapest = None
+        chosen = None
         for pb in breaks:
             raw = getattr(pb, 'price', None)
             if raw is None:
@@ -689,7 +719,32 @@ class CollatedBomExporterPlugin(
             per_unit = price / pack
             if cheapest is None or per_unit < cheapest:
                 cheapest = per_unit
-        return cheapest
+                chosen = pb
+        return cheapest, chosen
+
+    @staticmethod
+    def _cheapest_price(supplier_part):
+        """Lowest per-unit price across a supplier part's price breaks."""
+        price, _pb = CollatedBomExporterPlugin._cheapest_break(supplier_part)
+        return price
+
+    @staticmethod
+    def _price_updated(supplier_part):
+        """Date the cheapest price break was last updated, as YYYY-MM-DD.
+
+        InvenTree stamps `updated` on every price break (MetaMixin). Blank when
+        there is no price break, or on an older InvenTree without the field.
+        """
+        _price, pb = CollatedBomExporterPlugin._cheapest_break(supplier_part)
+        if pb is None:
+            return ''
+        stamp = getattr(pb, 'updated', None)
+        if stamp is None:
+            return ''
+        try:
+            return stamp.date().isoformat()
+        except AttributeError:
+            return str(stamp)[:10]
 
     @staticmethod
     def _pack_size(supplier_part):
@@ -726,6 +781,9 @@ class CollatedBomExporterPlugin(
             columns['supplier'] = _('Supplier')
             columns['supplier_sku'] = _('Supplier SKU')
             columns['mpn'] = _('Manufacturer Part No')
+            columns['supplier_link'] = _('Supplier Link')
+            columns['supplier_price'] = _('Supplier Price (InvenTree)')
+            columns['price_updated'] = _('Price Updated')
             columns['pack_size'] = _('Pack Size')
             columns['order_quantity'] = _('Order Qty')
             columns['unit_price'] = _('Unit Price')
@@ -755,6 +813,9 @@ class CollatedBomExporterPlugin(
         ('supplier', _('Supplier')),
         ('supplier_sku', _('Supplier SKU')),
         ('mpn', _('Manufacturer Part No')),
+        ('supplier_link', _('Supplier Link')),
+        ('supplier_price', _('Supplier Price (InvenTree)')),
+        ('price_updated', _('Price Updated')),
         ('order_quantity', _('Order Qty')),
         ('unit_price', _('Unit Price')),
         ('price_min', _('Price Min')),
@@ -781,6 +842,8 @@ class CollatedBomExporterPlugin(
                  name='collated-bom-download'),
             path('download-category/<int:pk>/', self.download_category_bom,
                  name='collated-bom-download-category'),
+            path('download-build/<int:pk>/', self.download_build_bom,
+                 name='collated-bom-download-build'),
             path('panel.js', self.serve_panel_js, name='collated-bom-panel-js'),
             path('digikey-test/', self.digikey_test,
                  name='collated-bom-digikey-test'),
@@ -791,11 +854,13 @@ class CollatedBomExporterPlugin(
     # ---- Part-page button (custom UI panel) --------------------------------
 
     def get_ui_panels(self, request, context, **kwargs):
-        """Add a 'Collated BOM' download panel to Part and Category pages.
+        """Add a 'Collated BOM' download panel to Part, Category and Build pages.
 
         On a Part page it downloads that assembly's collated BOM (assemblies
         only). On a Category page it downloads one combined collated BOM for
-        every assembly in the category and its sub-categories.
+        every assembly in the category and its sub-categories. On a Build Order
+        (Manufacturing) page it downloads the BOM for the part being built,
+        scaled to the build quantity.
         """
         target = context.get('target_model') or context.get('model')
         pk = context.get('target_id') or context.get('pk') or context.get('id')
@@ -812,6 +877,12 @@ class CollatedBomExporterPlugin(
                 pass
             return [self._bom_panel(
                 f'/plugin/{self.SLUG}/download/{pk}/', pk, _('Collated BOM'))]
+
+        if target == 'build':
+            # Manufacturing: export everything needed for this build order.
+            return [self._bom_panel(
+                f'/plugin/{self.SLUG}/download-build/{pk}/', pk,
+                _('Collated BOM'))]
 
         if target == 'partcategory':
             # Only show when the category (or its children) has an assembly.
@@ -1251,6 +1322,48 @@ export default renderPanel;
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         return response
 
+    def download_build_bom(self, request, pk):
+        """Collated BOM for a Build Order, scaled to the build quantity."""
+        try:
+            from build.models import Build
+            build = Build.objects.get(pk=pk)
+        except Exception:
+            return HttpResponse('Build order not found', status=404)
+
+        part = getattr(build, 'part', None)
+        if part is None:
+            return HttpResponse('Build order has no part', status=404)
+
+        quantity = _dec(getattr(build, 'quantity', ONE), ONE) or ONE
+
+        self.serializer_class = BomItemSerializer
+        self.components_only = True
+        self.export_levels = 0
+        self.export_stock_data = True
+        self.export_pricing = True
+        self.round_to_packs = True
+
+        items = BomItemSerializer.annotate_queryset(
+            self.prefetch_queryset(part.get_bom_items())
+        )
+        rows, grand_total = self._collate_rows(items, multiplier=quantity)
+
+        content = self._build_workbook_bytes(rows, grand_total)
+        date = timezone.now().date().isoformat()
+        reference = getattr(build, 'reference', '') or f'build-{pk}'
+        safe_name = ''.join(
+            c if c.isalnum() or c in '-_' else '_' for c in str(reference)
+        )
+        filename = f'Collated_BOM_{safe_name}_{date}.xlsx'
+        response = HttpResponse(
+            content,
+            content_type=(
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            ),
+        )
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response
+
     def download_formatted_bom(self, request, pk):
         """Build and return the fully styled collated BOM for a part."""
         try:
@@ -1365,10 +1478,21 @@ export default renderPanel;
         ws.freeze_panes = 'B2'
         ws.auto_filter.ref = f'A1:{get_column_letter(n)}1'
 
-        for key in ('unit_price', 'price_min', 'price_max', 'line_total'):
+        for key in ('unit_price', 'price_min', 'price_max', 'line_total',
+                    'supplier_price'):
             c = idx[key] + 1
             for r in range(2, total_row + 1):
                 ws.cell(row=r, column=c).number_format = '$#,##0.00'
+
+        # Supplier links open the product page straight from the sheet.
+        link_col = idx['supplier_link'] + 1
+        link_font = Font(color='0563C1', underline='single')
+        for r in range(2, total_row + 1):
+            cell = ws.cell(row=r, column=link_col)
+            url = str(cell.value or '').strip()
+            if url.startswith('http'):
+                cell.hyperlink = url
+                cell.font = link_font
 
         if rows:
             # Enough In Stock: solid fills (always visible), plus a live rule
@@ -1439,7 +1563,7 @@ export default renderPanel;
             tc.font = Font(bold=True)
             tc.border = top_border
             if keys[c - 1] in ('unit_price', 'price_min', 'price_max',
-                               'line_total'):
+                               'line_total', 'supplier_price'):
                 tc.number_format = '$#,##0.00'
 
         for c, key in enumerate(keys, start=1):
@@ -1451,7 +1575,7 @@ export default renderPanel;
                 v = ws.cell(row=r, column=c).value
                 if v is not None and not str(v).startswith('='):
                     longest = max(longest, len(str(v)))
-            cap = 45 if key == 'description' else 30
+            cap = 45 if key in ('description', 'supplier_link') else 30
             ws.column_dimensions[get_column_letter(c)].width = min(
                 max(longest + 2, 10), cap)
 
