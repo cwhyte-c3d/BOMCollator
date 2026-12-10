@@ -31,7 +31,7 @@ Part, IPN, Description, BOM Level, Total Quantity Required, then:
 - Stock columns (when "Stock data" is ticked): Current Stock, Shortfall, Enough
   In Stock.
 - Pricing columns (when "Pricing" is ticked): Supplier, Supplier SKU, Pack Size,
-  Order Qty, Unit Price, Line Total, Lead Time (days).
+  Order Qty, Price Min, Price Max, Whole Build Min, Whole Build Max, To Buy Min, To Buy Max, Lead Time (days).
 
 Followed by BOM Lines and Reference. With pricing on, a TOTAL row is added at the
 bottom.
@@ -47,7 +47,7 @@ bottom.
   back to the cheapest supplier price break. Parts with no price recorded leave
   the price and line total blank so you can spot the gap.
 - **Order Qty** is the shortfall (when stock is known) or the full requirement,
-  rounded up to the pack size. The line total is Unit Price x Order Qty.
+  rounded up to the pack size. Whole Build Min/Max = Total Qty x Price Min/Max (ignores stock). To Buy Min/Max = Order Qty x Price Min/Max (uses current stock). A price summary sits under the table.
 
 ## Lead time and estimated delivery
 

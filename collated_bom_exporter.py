@@ -9,9 +9,9 @@ is itself used twice comes out as eight.
 
 If stock data is included, each line also shows current stock, the shortfall and
 whether there is enough on hand. If pricing is included, each line shows the
-supplier, a unit price and a line total, with the order quantity rounded up to
-the supplier pack / minimum order size (need 5, sold in packs of 10 -> order
-10). A grand total sits at the bottom.
+supplier and four costs: whole build min/max (full quantity, ignores stock) and
+to buy min/max (shortfall only, rounded up to the supplier pack / minimum order
+size: need 5, sold in packs of 10 -> order 10). Totals sit at the bottom.
 
 Requires InvenTree 0.17.0 or newer (the data export plugin framework).
 """
@@ -80,6 +80,35 @@ def _round_up_to_pack(quantity, pack_size):
     return packs * pack_size
 
 
+# The four per-part costs, and the columns/totals that carry them.
+PRICE_TOTAL_COLUMNS = (
+    ('build_min', _('Whole Build Min')),
+    ('build_max', _('Whole Build Max')),
+    ('buy_min', _('To Buy Min')),
+    ('buy_max', _('To Buy Max')),
+)
+PRICE_TOTAL_KEYS = tuple(key for key, _label in PRICE_TOTAL_COLUMNS)
+MONEY_KEYS = ('price_min', 'price_max', 'supplier_price') + PRICE_TOTAL_KEYS
+
+
+def _price_pair(price_min, price_max):
+    """(lowest, highest) unit price, or (None, None) when neither is usable.
+
+    A part with only one price recorded uses it for both, so it still counts
+    towards every total. Zero or negative prices are treated as missing.
+    """
+    def usable(value):
+        value = _dec(value, default=None)
+        return value if value is not None and value > ZERO else None
+
+    low, high = usable(price_min), usable(price_max)
+    if low is None and high is None:
+        return None, None
+    low = low if low is not None else high
+    high = high if high is not None else low
+    return min(low, high), max(low, high)
+
+
 class CollatedBomOptionsSerializer(serializers.Serializer):
     """User-facing options shown in the BOM export dialog."""
 
@@ -109,8 +138,9 @@ class CollatedBomOptionsSerializer(serializers.Serializer):
         default=True,
         label=_('Pricing'),
         help_text=_(
-            'Include supplier, unit price, order quantity and line total, plus '
-            'a grand total row.'
+            'Include supplier, order quantity and four costs per part: whole '
+            'build min/max (ignores stock) and to buy min/max (uses current '
+            'stock), plus a grand total row.'
         ),
     )
 
@@ -191,7 +221,7 @@ class CollatedBomExporterPlugin(
         'a single line each, with true total quantities, a stock check and '
         'pack-rounded order pricing.'
     )
-    VERSION = '0.8.1'
+    VERSION = '0.9.0'
     AUTHOR = _('Contour3D')
 
     ExportOptionsSerializer = CollatedBomOptionsSerializer
@@ -225,13 +255,14 @@ class CollatedBomExporterPlugin(
         self.export_pricing = context.get('export_pricing', True)
         self.round_to_packs = context.get('round_to_packs', True)
 
-        rows, grand_total = self._collate_rows(self.prefetch_queryset(queryset))
+        rows, totals = self._collate_rows(self.prefetch_queryset(queryset))
 
         # Grand total row at the bottom.
         if self.export_pricing:
             total_row = {key: '' for key in headers.keys()}
             total_row['part'] = str(_('TOTAL'))
-            total_row['line_total'] = normalize(grand_total)
+            for key in PRICE_TOTAL_KEYS:
+                total_row[key] = normalize(totals[key])
             rows.append(total_row)
 
         return rows
@@ -239,8 +270,10 @@ class CollatedBomExporterPlugin(
     def _collate_rows(self, top_items, multiplier=ONE):
         """Collate the BOM tree under the given top-level items.
 
-        Returns (rows, grand_total) where rows is the finalised list of dicts
-        (without the TOTAL row). Shared by the export dialog and the styled
+        Returns (rows, totals) where rows is the finalised list of dicts
+        (without the TOTAL row) and totals holds the four price totals
+        (PRICE_TOTAL_KEYS) plus 'missing_price', the count of parts with no
+        price at all. Shared by the export dialog and the styled
         download so both produce identical numbers.
 
         `multiplier` scales every quantity, so a Build Order for 3 units
@@ -253,7 +286,8 @@ class CollatedBomExporterPlugin(
             self._process(bom_item, level=1, multiplier=_dec(multiplier, ONE))
 
         rows = list(self.collated.values())
-        grand_total = ZERO
+        totals = {key: ZERO for key in PRICE_TOTAL_KEYS}
+        totals['missing_price'] = 0
 
         # Finalise derived fields now that totals are complete.
         for row in rows:
@@ -289,7 +323,6 @@ class CollatedBomExporterPlugin(
                     else need
                 )
 
-                unit_price = row.get('_unit_price')
                 row['supplier'] = row.get('_supplier', '')
                 row['supplier_sku'] = row.get('_sku', '')
                 row['mpn'] = row.get('_mpn', '')
@@ -312,14 +345,25 @@ class CollatedBomExporterPlugin(
                 lead = row.get('_lead_time')
                 row['lead_time'] = normalize(_dec(lead)) if lead is not None else ''
 
-                if unit_price is not None:
-                    line_total = _dec(unit_price) * _dec(order_qty)
-                    grand_total += line_total
-                    row['unit_price'] = normalize(_dec(unit_price))
-                    row['line_total'] = normalize(line_total)
+                # Four costs per part. "Whole build" ignores stock and prices
+                # the full quantity (matches InvenTree's own BOM price range).
+                # "To buy" prices only what we are short of, rounded to packs.
+                # A part with only one price uses it for both min and max.
+                low, high = _price_pair(pmin, pmax)
+                if low is None:
+                    totals['missing_price'] += 1
+                    for key in PRICE_TOTAL_KEYS:
+                        row[key] = ''
                 else:
-                    row['unit_price'] = ''
-                    row['line_total'] = ''
+                    costs = {
+                        'build_min': low * total,
+                        'build_max': high * total,
+                        'buy_min': low * order_qty,
+                        'buy_max': high * order_qty,
+                    }
+                    for key, value in costs.items():
+                        totals[key] += value
+                        row[key] = normalize(value)
 
             row['reference'] = ', '.join(sorted(r for r in row['_refs'] if r))
 
@@ -337,13 +381,13 @@ class CollatedBomExporterPlugin(
         # Strip the private working fields before returning.
         for row in rows:
             for key in ('_total', '_available', '_refs', '_level', '_pack',
-                        '_unit_price', '_price_min', '_price_max',
+                        '_price_min', '_price_max',
                         '_supplier', '_sku', '_mpn', '_lead_time',
                         '_supplier_link', '_supplier_price',
                         '_price_updated'):
                 row.pop(key, None)
 
-        return rows, grand_total
+        return rows, totals
 
     def _process(
         self,
@@ -407,7 +451,6 @@ class CollatedBomExporterPlugin(
                 row['_available'] = available if available is not None else None
 
             if self.export_pricing:
-                row['_unit_price'] = self._unit_price(data)
                 row['_price_min'] = _dec(data.get('pricing_min'), default=None)
                 row['_price_max'] = _dec(data.get('pricing_max'), default=None)
                 info = self._supplier_info(part)
@@ -423,20 +466,6 @@ class CollatedBomExporterPlugin(
                 row['_lead_time'] = self._lead_time(part, info['supplier_part'])
 
         self.collated[key] = row
-
-    @staticmethod
-    def _unit_price(serializer_data) -> "Decimal | None":
-        """Per-unit price from InvenTree's computed BOM pricing.
-
-        Uses the minimum price where available, falling back to the maximum.
-        """
-        for field in ('pricing_min', 'pricing_max'):
-            value = serializer_data.get(field)
-            if value is not None:
-                price = _dec(value, default=None) if value is not None else None
-                if price is not None and price > ZERO:
-                    return price
-        return None
 
     @staticmethod
     def _supplier_info(part):
@@ -786,10 +815,10 @@ class CollatedBomExporterPlugin(
             columns['price_updated'] = _('Price Updated')
             columns['pack_size'] = _('Pack Size')
             columns['order_quantity'] = _('Order Qty')
-            columns['unit_price'] = _('Unit Price')
             columns['price_min'] = _('Price Min')
             columns['price_max'] = _('Price Max')
-            columns['line_total'] = _('Line Total')
+            for key, label in PRICE_TOTAL_COLUMNS:
+                columns[key] = label
             columns['lead_time'] = _('Lead Time (days)')
 
         columns['occurrences'] = _('Recurrences')
@@ -817,10 +846,9 @@ class CollatedBomExporterPlugin(
         ('supplier_price', _('Supplier Price (InvenTree)')),
         ('price_updated', _('Price Updated')),
         ('order_quantity', _('Order Qty')),
-        ('unit_price', _('Unit Price')),
         ('price_min', _('Price Min')),
         ('price_max', _('Price Max')),
-        ('line_total', _('Line Total')),
+        *PRICE_TOTAL_COLUMNS,
         ('lead_time', _('Lead Time (days)')),
         ('est_delivery', _('Est. Delivery (if ordered today)')),
         ('occurrences', _('Recurrences')),
@@ -1306,9 +1334,9 @@ export default renderPanel;
             )
             combined.extend(list(items))
 
-        rows, grand_total = self._collate_rows(combined)
+        rows, totals = self._collate_rows(combined)
 
-        content = self._build_workbook_bytes(rows, grand_total)
+        content = self._build_workbook_bytes(rows, totals)
         date = timezone.now().date().isoformat()
         safe_name = ''.join(
             c if c.isalnum() or c in '-_' else '_' for c in str(category.name))
@@ -1346,9 +1374,9 @@ export default renderPanel;
         items = BomItemSerializer.annotate_queryset(
             self.prefetch_queryset(part.get_bom_items())
         )
-        rows, grand_total = self._collate_rows(items, multiplier=quantity)
+        rows, totals = self._collate_rows(items, multiplier=quantity)
 
-        content = self._build_workbook_bytes(rows, grand_total)
+        content = self._build_workbook_bytes(rows, totals)
         date = timezone.now().date().isoformat()
         reference = getattr(build, 'reference', '') or f'build-{pk}'
         safe_name = ''.join(
@@ -1382,9 +1410,9 @@ export default renderPanel;
         items = BomItemSerializer.annotate_queryset(
             self.prefetch_queryset(part.get_bom_items())
         )
-        rows, grand_total = self._collate_rows(items)
+        rows, totals = self._collate_rows(items)
 
-        content = self._build_workbook_bytes(rows, grand_total)
+        content = self._build_workbook_bytes(rows, totals)
         date = timezone.now().date().isoformat()
         safe_name = ''.join(c if c.isalnum() or c in '-_' else '_' for c in str(part.name))
         filename = f'Collated_BOM_{safe_name}_{date}.xlsx'
@@ -1397,7 +1425,55 @@ export default renderPanel;
         response['Content-Disposition'] = f'attachment; filename="{filename}"'
         return response
 
-    def _build_workbook_bytes(self, rows, grand_total):
+    @staticmethod
+    def _add_price_summary(ws, idx, total_row, missing_price):
+        """Price summary block under the table: lowest and highest cost for
+        the whole build (ignores stock) and for what we still need to buy
+        (uses current stock). Each figure points at the TOTAL row cell, so the
+        two can never disagree.
+        """
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        label_col = idx['part'] + 1
+        low_col, high_col = label_col + 3, label_col + 4
+        start = total_row + 2
+        header_fill = PatternFill('solid', fgColor='1F2A37')
+        header_font = Font(bold=True, color='FFFFFF')
+
+        def ref(key):
+            return f'={get_column_letter(idx[key] + 1)}{total_row}'
+
+        lines = [
+            ('Price summary', 'Lowest', 'Highest'),
+            ('Whole build (ignores stock)', ref('build_min'), ref('build_max')),
+            ('To buy (uses current stock)', ref('buy_min'), ref('buy_max')),
+        ]
+        for offset, (label, low, high) in enumerate(lines):
+            r = start + offset
+            ws.merge_cells(start_row=r, start_column=label_col,
+                           end_row=r, end_column=low_col - 1)
+            cells = (ws.cell(row=r, column=label_col, value=label),
+                     ws.cell(row=r, column=low_col, value=low),
+                     ws.cell(row=r, column=high_col, value=high))
+            for cell in cells:
+                if offset == 0:
+                    cell.fill, cell.font = header_fill, header_font
+                else:
+                    cell.font = Font(bold=cell.column == label_col)
+            for cell in cells[1:]:
+                cell.number_format = '$#,##0.00'
+                cell.alignment = Alignment(horizontal='right')
+
+        note = ('Whole build prices the full quantity of every part. To buy '
+                'prices only the shortfall, rounded up to pack size.')
+        if missing_price:
+            note += (f' {missing_price} part(s) have no price in InvenTree and '
+                     'are left out of all four totals.')
+        cell = ws.cell(row=start + len(lines), column=label_col, value=note)
+        cell.font = Font(italic=True, color='6B7280')
+
+    def _build_workbook_bytes(self, rows, totals):
         """Render the collated rows into a styled .xlsx and return the bytes."""
         import io
 
@@ -1447,7 +1523,8 @@ export default renderPanel;
         # TOTAL row: money summed, lead time as the longest (critical path).
         total = [''] * len(keys)
         total[idx['part']] = 'TOTAL'
-        total[idx['line_total']] = float(grand_total) if grand_total else 0
+        for key in PRICE_TOTAL_KEYS:
+            total[idx[key]] = float(totals[key])
         leads = [num(r.get('lead_time')) for r in rows]
         leads = [x for x in leads if x is not None]
         if leads:
@@ -1478,8 +1555,7 @@ export default renderPanel;
         ws.freeze_panes = 'B2'
         ws.auto_filter.ref = f'A1:{get_column_letter(n)}1'
 
-        for key in ('unit_price', 'price_min', 'price_max', 'line_total',
-                    'supplier_price'):
+        for key in MONEY_KEYS:
             c = idx[key] + 1
             for r in range(2, total_row + 1):
                 ws.cell(row=r, column=c).number_format = '$#,##0.00'
@@ -1562,9 +1638,10 @@ export default renderPanel;
             tc = ws.cell(row=total_row, column=c)
             tc.font = Font(bold=True)
             tc.border = top_border
-            if keys[c - 1] in ('unit_price', 'price_min', 'price_max',
-                               'line_total', 'supplier_price'):
+            if keys[c - 1] in MONEY_KEYS:
                 tc.number_format = '$#,##0.00'
+
+        self._add_price_summary(ws, idx, total_row, totals['missing_price'])
 
         for c, key in enumerate(keys, start=1):
             if key == 'ordered':

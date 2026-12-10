@@ -10,7 +10,7 @@ exported .xlsx and it will:
   - colour "Enough In Stock" green for Yes, red for No,
   - add "Est. Delivery" = today + Lead Time (days) so you can see, at a glance,
     when each line would land if ordered now,
-  - format Unit Price and Line Total as currency,
+  - format the prices and the four cost columns as currency,
   - rebuild a bold TOTAL row (total quantity, order qty and total cost),
   - bold the header, freeze it, add a filter, and size the columns.
 
@@ -45,11 +45,15 @@ STOCK_FLAG_COLUMN = "Enough In Stock"
 LEAD_COLUMN = "Lead Time (days)"
 DELIVERY_COLUMN = "Est. Delivery (if ordered today)"
 ORDERED_COLUMN = "Ordered"
+# The four costs: whole build ignores stock, to buy uses current stock.
+PRICE_TOTAL_COLUMNS = ["Whole Build Min", "Whole Build Max",
+                       "To Buy Min", "To Buy Max"]
+# "Unit Price" and "Line Total" are kept so exports from before v0.9.0 still format.
 CURRENCY_COLUMNS = ["Unit Price", "Price Min", "Price Max", "Line Total",
-                    "Supplier Price (InvenTree)"]
+                    "Supplier Price (InvenTree)"] + PRICE_TOTAL_COLUMNS
 # Only total the money. Summing quantities across unlike parts (metres of cable
 # plus counts of connectors) is meaningless, so those columns get no total.
-SUM_COLUMNS = ["Line Total"]
+SUM_COLUMNS = ["Line Total"] + PRICE_TOTAL_COLUMNS
 TOTAL_LABEL = "TOTAL"
 TICK = "✔"  # heavy check mark
 
@@ -121,7 +125,7 @@ def format_workbook(input_path: Path, output_path: Path) -> None:
             kept.remove(name)
 
     # Anchor the lead-time pair just after the pricing.
-    for anchor in ("Line Total", "Order Qty", "Total Quantity Required"):
+    for anchor in ("To Buy Max", "Line Total", "Order Qty", "Total Quantity Required"):
         if anchor in kept:
             at = kept.index(anchor) + 1
             break

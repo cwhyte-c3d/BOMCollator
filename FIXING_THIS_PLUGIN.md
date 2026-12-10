@@ -23,7 +23,7 @@ Adds stock comparison (current stock, shortfall), pack-rounded order quantities,
 supplier + pricing with a grand total, a longest-lead-time total, and lead time
 -> estimated delivery. Output columns (slim set): Ordered, Part, BOM Level,
 Total Quantity Required, Current Stock, Shortfall, Enough In Stock, Supplier,
-Order Qty, Unit Price, Line Total, Lead Time (days), Est. Delivery, Recurrences,
+Order Qty, Price Min, Price Max, Whole Build Min, Whole Build Max, To Buy Min, To Buy Max, Lead Time (days), Est. Delivery, Recurrences,
 Description. IPN and Reference are dropped.
 
 ### Three ways it produces a file (IMPORTANT)
